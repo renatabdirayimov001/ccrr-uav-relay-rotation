@@ -1,0 +1,13 @@
+cff-version: 1.2.0
+message: "If you use this software or data, please cite it as below."
+title: "ccrr-uav-relay-rotation: chance-constrained, chain-coupled relay rotation for battery-limited multi-hop UAV relay chains (simulator, notebooks and results)"
+authors:
+  - family-names: Abdirayimov
+    given-names: Renat
+    affiliation: "Tashkent University of Information Technologies named after Muhammad al-Khwarizmi"
+    email: r.abdirayimov@tuit.uz
+version: "1.0.0"
+date-released: "2026-12-19"
+license: MIT
+repository-code: "https://github.com/renatabdirayimov001/ccrr-uav-relay-rotation"
+keywords: [UAV relay chain, battery replacement, make-before-break, chance constraint, wind uncertainty, emergency communication, persistent service]
