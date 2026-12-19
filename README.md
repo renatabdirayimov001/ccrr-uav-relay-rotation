@@ -1,12 +1,14 @@
 # CCRR: Chance-Constrained, Chain-Coupled Relay Rotation for Multi-Hop UAV Relay Chains
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25406501.svg)](https://doi.org/10.5281/zenodo.25406501)
+
 Research code and data for the paper
 
 > R. Abdirayimov, *Chance-constrained, chain-coupled relay rotation for battery-limited multi-hop UAV relay chains in emergency communications under wind and battery uncertainty* (submitted to *Ad Hoc Networks*).
 
 Part of the PhD research of **Renat Abdirayimov** (Tashkent University of Information Technologies named after Muhammad al-Khwarizmi).
 
-Code: MIT licence. Data and figures: CC BY 4.0.
+Code: MIT licence. Data and figures: CC BY 4.0. Archived on Zenodo: [10.5281/zenodo.25406501](https://doi.org/10.5281/zenodo.25406501) (v1.0.0).
 
 ---
 
@@ -77,4 +79,4 @@ Methods: `THR30`, `THR50`, `ERDELJ`, `ERDELJ_D`, `CASCADE`, `PHERR`, `RISK_IND`,
 
 ## Citation
 
-See `CITATION.cff`. A Zenodo DOI will be added after the first release.
+See `CITATION.cff`. Software and data: R. Abdirayimov, *ccrr-uav-relay-rotation* (v1.0.0), Zenodo, 2026. doi:[10.5281/zenodo.25406501](https://doi.org/10.5281/zenodo.25406501).

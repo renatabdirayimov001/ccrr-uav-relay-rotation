@@ -4,10 +4,12 @@ title: "ccrr-uav-relay-rotation: chance-constrained, chain-coupled relay rotatio
 authors:
   - family-names: Abdirayimov
     given-names: Renat
-    affiliation: "Tashkent University of Information Technologies named after Muhammad al-Khwarizmi"
+    orcid: "https://orcid.org/0009-0005-3636-8864"
+    affiliation: "Department of Infocommunication Engineering, Tashkent University of Information Technologies named after Muhammad al-Khwarizmi"
     email: r.abdirayimov@tuit.uz
 version: "1.0.0"
 date-released: "2026-12-19"
 license: MIT
+doi: 10.5281/zenodo.25406501
 repository-code: "https://github.com/renatabdirayimov001/ccrr-uav-relay-rotation"
 keywords: [UAV relay chain, battery replacement, make-before-break, chance constraint, wind uncertainty, emergency communication, persistent service]
