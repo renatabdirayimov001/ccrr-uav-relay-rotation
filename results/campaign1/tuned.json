@@ -1,0 +1,51 @@
+{
+ "ERDELJ": {
+  "erdelj_req": 0.66
+ },
+ "ERDELJ_D": {
+  "margin": 0.25
+ },
+ "ERDELJ_D_A": {
+  "margin": 0.25
+ },
+ "CASCADE": {
+  "cascade_ct": 0.64
+ },
+ "PHERR": {
+  "pherr_margin": 0.2
+ },
+ "RISK_IND": {
+  "eps_ind": 0.05,
+  "eps_crash": 0.2
+ },
+ "RISK_IND_A": {
+  "eps_ind": 0.05,
+  "eps_crash": 0.2
+ },
+ "CCRR": {
+  "eps_chain": 0.2,
+  "eps_crash": 0.2,
+  "early_h": 1000000000.0
+ },
+ "ORACLE": {
+  "eps_chain": 0.2,
+  "eps_crash": 0.2,
+  "early_h": 1000000000.0
+ },
+ "CCRR_noCouple": {
+  "eps_chain": 0.2,
+  "eps_crash": 0.2,
+  "early_h": 1000000000.0
+ },
+ "CCRR_noAnnounce": {
+  "eps_chain": 0.2,
+  "eps_crash": 0.2,
+  "early_h": 1000000000.0
+ },
+ "CCRR_noRisk": {
+  "eps_chain": 0.2,
+  "eps_crash": 0.2,
+  "early_h": 1000000000.0,
+  "margin": 0.25
+ }
+}

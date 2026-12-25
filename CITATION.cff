@@ -1,14 +1,14 @@
 cff-version: 1.2.0
 message: "If you use this software or data, please cite it as below."
-title: "ccrr-uav-relay-rotation: chance-constrained, chain-coupled relay rotation for battery-limited multi-hop UAV relay chains (simulator, notebooks and results)"
+title: "ccrr-uav-relay-rotation: chain-coupled relay rotation for battery-limited multi-hop UAV relay chains (simulator, notebooks and results)"
 authors:
   - family-names: Abdirayimov
     given-names: Renat
     orcid: "https://orcid.org/0009-0005-3636-8864"
     affiliation: "Department of Infocommunication Engineering, Tashkent University of Information Technologies named after Muhammad al-Khwarizmi"
     email: r.abdirayimov@tuit.uz
-version: "1.0.0"
-date-released: "2026-12-19"
+version: "2.0.0"
+date-released: "2026-12-25"
 license: MIT
 doi: 10.5281/zenodo.25406501
 repository-code: "https://github.com/renatabdirayimov001/ccrr-uav-relay-rotation"

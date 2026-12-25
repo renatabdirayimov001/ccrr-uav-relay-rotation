@@ -1,5 +1,5 @@
 """
-CCRR simulator v0.3
+CCRR simulator v0.4
 Chance-constrained, chain-coupled relay rotation for battery-limited multi-hop UAV relay
 chains in emergency (FVV) communications, evaluated at packet level.
 
@@ -22,8 +22,14 @@ What is new compared with v0.1
 v0.3 changes: common random numbers (separate RNG streams for wind, batteries, channel, traffic),
 fixed wind regimes (mean speed + OU fluctuation; Weibull draw optional), environmental turbulence per
 location, CCRR forecast term for return-wind change over the planning horizon, stricter IDEAL oracle.
+v0.4 changes (after internal review): air-speed limit with wind-dependent ground speed and flight time,
+altitude-dependent air density and rotor parameters of a 6.5 kg platform, wind-direction uncertainty in the
+return-energy risk term, announcements sent as lossy one-hop packets with a geometric initial link estimate,
+optional network features (announcement, queue hand-off, urgent store) for any method (suffix _A), one
+safety rule for all margin-based methods, per-seed shadowing, an oracle-informed planner with real flights,
+mis-specified planner uncertainty, calibration counters (reserve violations, empty-position events).
 """
-import math, random, os
+import math, random, os, time
 import numpy as np
 
 DEFAULTS = dict(
@@ -34,18 +40,26 @@ DEFAULTS = dict(
     place_along=600.0, place_lateral=1500.0,
     b_snap_radius=400.0, snr_ok=12.0,
     # radio
-    f_hz=2.4e9, pt_dbm=27.0, g_dbi=3.0, noise_dbm=-101.0,
+    f_hz=2.4e9, pt_dbm=27.0, g_dbi=3.0, noise_dbm=-101.0,   # thermal noise over 20 MHz
+    bandwidth_mhz=20.0, phy_rate_mbps=6.0, pkt_bytes=256,
     shadow_sigma=3.0, slow_sigma=2.0, slow_tau=5.0, rician_k_db=7.0,
     snr50=8.0, pdr_slope=1.0, mac_tries=4, t_slot_ms=1.5,
     # UAV / energy
     e_max_wh=548.0, p_hover=700.0, p_fly=576.0, v_fly=15.0, mass=6.5, climb_eff=0.7,
+    v_air_max=23.0,                  # maximum air speed of the platform (m/s)
+    wind_limit=15.0,                 # wind-resistance limit; time above it is reported
+    density_altitude=True,           # altitude-dependent air density in the power model
+    induced_share=0.75,              # induced share of hover power (multirotor)
+    v_induced=5.4,                   # mean induced velocity in hover at sea level (m/s): sqrt(W/(2 rho A)), 6.5 kg, A=0.893 m^2
+    safety=0.05,
+    plan_period=1.0,                 # period of rotation decisions (s)                     # extra reserve of the common safety rule of margin-based methods
     reserve=0.05,                    # fraction of nominal capacity kept on landing
     cap_sigma=0.05,                  # usable-capacity spread between batteries
     soc_bias_sigma=0.03,             # SoC gauge bias (fraction of nominal capacity)
     gust_cv=0.05, gust_tau=30.0,     # multiplicative power noise (turbulence)
     a_wind=0.0021,                   # hover power increase: +30 % at 12 m/s
     # wind
-    wind_fixed=True, wind_mean=5.0, wind_lambda=5.0, wind_c=2.0, wind_href=10.0, wind_p=0.143,
+    wind_fixed=True, wind_mean=4.0, wind_lambda=5.0, wind_c=2.0, wind_href=10.0, wind_p=0.143,
     wind_cv=0.30, wind_tau=600.0, dir_sigma=0.4, dir_tau=900.0, wind_meas_sigma=1.0,
     # station
     station_mode="swap", t_swap=180.0, p_charge=550.0, station_cap=1,
@@ -58,10 +72,13 @@ DEFAULTS = dict(
     # method parameters
     erdelj_req=0.45, margin=0.05, cascade_ct=0.60, pherr_margin=0.05,
     eps_ind=0.05, eps_chain=0.10, eps_crash=0.05,
+    plan_unc_scale=1.0,              # planner's assumed uncertainty / true uncertainty (mis-specification)
+    ann_tries=3, ann_loss=0.0,       # announcement retransmissions and extra loss probability
     t_settle=10.0, t_guard=20.0, t_overlap=1.0, early_h=900.0, proj_rounds=2, early_rule="improve",
 )
 
-METHODS = ["THR30", "THR50", "ERDELJ", "ERDELJ_D", "CASCADE", "PHERR", "RISK_IND", "IDEAL", "CCRR"]
+METHODS = ["THR30", "THR50", "ERDELJ", "ERDELJ_D", "ERDELJ_D_A", "CASCADE", "PHERR", "RISK_IND", "RISK_IND_A",
+           "ORACLE", "IDEAL", "CCRR"]
 ABLATIONS = ["CCRR_noRisk", "CCRR_noCouple", "CCRR_noAnnounce"]
 
 def zq(eps):
@@ -181,17 +198,36 @@ def pdr_of_snr(snr, cfg):
 # ----------------------------------------------------------------------------
 # Rotary-wing power (Zeng, Xu, Zhang 2019), scaled so that P(0) = p_hover
 # ----------------------------------------------------------------------------
-def _zeng(V):
-    P0, Pi, U, v0, d0, rho, s, A = 79.86, 88.63, 120.0, 4.03, 0.6, 1.225, 0.05, 0.503
+def air_density(h_msl):
+    """ISA troposphere density (kg/m^3) at altitude h (m above sea level)."""
+    return 1.225 * max(1.0 - 2.25577e-5 * h_msl, 0.1) ** 4.2559
+
+def _rotor(V, rho, cfg):
+    """Rotary-wing power curve in the form of Zeng, Xu and Zhang (2019), expressed relative to sea-level hover power.
+    Multirotor hover is dominated by induced power, so the hover split is set to induced_share (momentum theory with
+    a figure of merit of about 0.7) instead of Zeng's fixed-wing-rotor values; the parasite term keeps Zeng's
+    drag constants relative to hover. Density dependence: blade-profile and parasite ~ rho, induced power and
+    mean induced velocity ~ rho^-1/2."""
+    U, d0, s_, A = 120.0, 0.6, 0.05, 0.503
+    r = rho / 1.225; fi = cfg["induced_share"]
+    P0 = (1 - fi) * r; Pi = fi / math.sqrt(r); v0 = cfg["v_induced"] / math.sqrt(r)
     return (P0 * (1 + 3 * V * V / U / U) + Pi * math.sqrt(math.sqrt(1 + V ** 4 / (4 * v0 ** 4)) - V * V / (2 * v0 * v0))
-            + 0.5 * d0 * rho * s * A * V ** 3)
-_Z0 = _zeng(0.0)
+            + 0.5 * d0 * rho * s_ * A * V ** 3 / 168.49)
 
-def p_forward(V, cfg):
-    return cfg["p_hover"] * _zeng(V) / _Z0
+def p_forward(V, cfg, h_msl=0.0):
+    rho = air_density(h_msl) if cfg["density_altitude"] else 1.225
+    return cfg["p_hover"] * _rotor(V, rho, cfg) / _rotor(0.0, 1.225, cfg)
 
-def p_hover_wind(w, cfg):
-    return cfg["p_hover"] * (1 + cfg["a_wind"] * w * w)
+def p_hover_wind(w, cfg, h_msl=0.0):
+    rho = air_density(h_msl) if cfg["density_altitude"] else 1.225
+    return cfg["p_hover"] * _rotor(0.0, rho, cfg) / _rotor(0.0, 1.225, cfg) * (1 + cfg["a_wind"] * w * w)
+
+def ground_speed(dirv, w, cfg):
+    """Largest ground speed <= v_fly along unit vector dirv such that the air speed |v d - w| <= v_air_max."""
+    dw = float(dirv[0] * w[0] + dirv[1] * w[1]); ww = float(w[0] * w[0] + w[1] * w[1])
+    disc = dw * dw - ww + cfg["v_air_max"] ** 2
+    if disc < 0: return 1.0                                   # cannot hold the track: crawl
+    return max(1.0, min(cfg["v_fly"], dw + math.sqrt(disc)))
 
 # ----------------------------------------------------------------------------
 # Scenario
@@ -219,15 +255,19 @@ class Scenario:
                 self.b_snapped = (R > 0 and i == 0)
                 break
         L = len(self.locs)
-        rng = np.random.default_rng(777 + seed)
-        self.snr0 = np.full((L, L), -50.0)
+        self.snr_mean = np.full((L, L), -50.0); self.snr_geo = np.full((L, L), -50.0)
+        lam = 3e8 / cfg["f_hz"]
         for i in range(L):
             for j in range(i + 1, L):
-                s = mean_snr(self.ter, self.locs[i], self.locs[j], cfg) + rng.normal(0, cfg["shadow_sigma"])
-                self.snr0[i, j] = self.snr0[j, i] = s
+                self.snr_mean[i, j] = self.snr_mean[j, i] = mean_snr(self.ter, self.locs[i], self.locs[j], cfg)
+                d = max(float(np.linalg.norm(self.locs[i] - self.locs[j])), 1.0)
+                g = cfg["pt_dbm"] + 2 * cfg["g_dbi"] - 20 * math.log10(4 * math.pi * d / lam) - cfg["noise_dbm"]
+                self.snr_geo[i, j] = self.snr_geo[j, i] = g          # free-space (geometric) estimate
+        self.snr0 = self.snr_mean
         self.dist_station = [float(np.linalg.norm(s[:2] - self.A[:2])) for s in self.slots]
         self.dir_station = [(s[:2] - self.A[:2]) / max(np.linalg.norm(s[:2] - self.A[:2]), 1.0) for s in self.slots]
         self.slot_agl = [float(s[2] - self.ter.h(s[0], s[1])) for s in self.slots]
+        self.slot_msl = [float(s[2]) for s in self.slots]
 
     def _place(self, xb, yb):
         cfg = self.cfg
@@ -273,6 +313,7 @@ class Scenario:
                 "slot_agl_m": self.slot_agl,
                 "slot_dist_km": [d / 1000 for d in self.dist_station],
                 "chain_snr_db": [float(self.snr0[i, i + 1]) for i in range(K + 1)],
+                "slot_msl_m": self.slot_msl, "A_msl_m": float(self.A[2]),
                 "AB_direct_snr_db": float(self.snr0[0, K + 1])}
 
 # ----------------------------------------------------------------------------
@@ -308,12 +349,14 @@ STANDBY, SWAPQ, SWAPPING, OUT, WAITING, SERVING, RETURNING, CRASHED = range(8)
 
 class UAV:
     __slots__ = ("id", "state", "E", "C", "bias", "slot", "t_arrive", "t_done", "uid", "leave_at",
-                 "requested", "flight_J", "dirv", "agl", "gust", "p_meas", "dest", "plan_leave", "sorties")
+                 "requested", "flight_J", "dirv", "agl", "gust", "p_meas", "dest", "plan_leave", "sorties",
+                 "rem", "h_msl", "forced_dep")
     def __init__(self, i, C, bias):
         self.id = i; self.state = STANDBY; self.C = C; self.E = C; self.bias = bias
         self.slot = None; self.t_arrive = 0.0; self.t_done = 0.0; self.uid = None; self.leave_at = None
         self.requested = False; self.flight_J = 0.0; self.dirv = np.zeros(2); self.agl = 100.0
         self.gust = 0.0; self.p_meas = None; self.dest = None; self.plan_leave = None; self.sorties = 0
+        self.rem = 0.0; self.h_msl = 0.0; self.forced_dep = False
 
 class Sim:
     def __init__(self, cfg, scen, method, seed):
@@ -321,21 +364,34 @@ class Sim:
         # common random numbers: every stochastic environment process has its own stream, so all methods
         # see exactly the same wind, turbulence, batteries, slow fading and traffic for a given seed
         ss = np.random.SeedSequence(seed)
-        cw, cc, ct, cp, cb = ss.spawn(5)
+        cw, cc, ct, cp, cb, csh = ss.spawn(6)
         self.rng_w = np.random.default_rng(cw); self.rng_c = np.random.default_rng(cc)
         self.rng_t = np.random.default_rng(ct); self.rng = np.random.default_rng(cp)
         self.prng = random.Random(seed)
-        self.base = "CCRR" if method.startswith("CCRR") else method
+        self.netA = method.endswith("_A")                      # baseline with CCRR's network features
+        m0 = method[:-2] if self.netA else method
+        self.base = "CCRR" if (m0.startswith("CCRR") or m0 == "ORACLE") else m0
+        self.oracle = (m0 == "ORACLE")
         self.flags = dict(risk=True, couple=True, announce=True)
-        if method == "CCRR_noRisk": self.flags["risk"] = False
-        if method == "CCRR_noCouple": self.flags["couple"] = False
-        if method == "CCRR_noAnnounce": self.flags["announce"] = False
-        self.announce = (self.base == "CCRR" and self.flags["announce"]) or self.base == "IDEAL"
-        self.risk = (self.base == "RISK_IND") or (self.base == "CCRR" and self.flags["risk"])
+        if m0 == "CCRR_noRisk": self.flags["risk"] = False
+        if m0 == "CCRR_noCouple": self.flags["couple"] = False
+        if m0 == "CCRR_noAnnounce": self.flags["announce"] = False
+        # network features: announced join/leave, queue hand-off, urgent store
+        self.announce = (self.base == "CCRR" and self.flags["announce"]) or self.base == "IDEAL" or self.netA
+        self.risk = (self.base == "RISK_IND") or (self.base == "CCRR" and self.flags["risk"] and not self.oracle)
+        self.wind_aware = self.risk or self.oracle
         K, S = cfg["K"], cfg["S"]
         self.K = K
         self.Emax = cfg["e_max_wh"] * 3600.0
         self.wind = Wind(cfg, self.rng_w)
+        rs = np.random.default_rng(csh)                     # per-seed shadowing realisation
+        L = K + 2; sh = np.triu(rs.normal(0, cfg["shadow_sigma"], (L, L)), 1)
+        self.snr0 = scen.snr_mean + sh + sh.T
+        self.landings = 0; self.reserve_viol = 0; self.forced_landings = 0; self.forced_viol = 0
+        self.empty_events = 0; self._was_empty = [False] * K; self.over_env_s = 0.0; self.cap_bind_s = 0.0
+        self.air_s = 0.0; self.ann_sent = 0; self.ann_lost = 0
+        self.us = cfg["plan_unc_scale"]
+        self.plan_s = 0.0; self.plan_n = 0
         self.gust_env = np.zeros(K)                    # turbulence at each slot location (environmental)
         self.rng_b = [np.random.default_rng(x) for x in cb.spawn(K + S)]   # battery sequence of each UAV
         self.uavs = [UAV(i, self.Emax * (1 + self.rng_b[i].normal(0, cfg["cap_sigma"])),
@@ -360,19 +416,23 @@ class Sim:
         self.z_ind = zq(cfg["eps_ind"]); self.z_chain = zq(cfg["eps_chain"] / K); self.z_crash = zq(cfg["eps_crash"])
         # wind measurement noise (planner's estimate of the current wind vector)
         self.wind_est = None
+        self.wind_noise = np.zeros(2)           # replaced by the measured-wind error process in run()
         for k in range(K):
             self._launch(self.uavs[k], k, successor=True)
 
     # ---------------- energy model (truth) ----------------
     def power_true(self, u):
+        """True power and ground speed (ground speed 0 while hovering)."""
         c = self.cfg
         w = self.wind.vec(u.agl)
         if u.state in (OUT, RETURNING):
-            air = c["v_fly"] * u.dirv - w
-            P = p_forward(float(np.hypot(air[0], air[1])), c)
+            vg = ground_speed(u.dirv, w, c)
+            air = vg * u.dirv - w
+            P = p_forward(float(np.hypot(air[0], air[1])), c, u.h_msl)
         else:
-            P = p_hover_wind(float(np.hypot(w[0], w[1])), c)
-        return P * (1 + u.gust)
+            vg = 0.0
+            P = p_hover_wind(float(np.hypot(w[0], w[1])), c, u.h_msl)
+        return P * (1 + u.gust), vg
 
     # ---------------- planner-side estimates ----------------
     def soc_rep(self, u):
@@ -381,26 +441,37 @@ class Sim:
     def E_rep(self, u):
         return self.soc_rep(u) * self.Emax           # planner converts with nominal capacity
 
-    def flight_time(self, k):
-        return self.sc.dist_station[k] / self.cfg["v_fly"]
+    def flight_time(self, k, back=False):
+        """Planner estimate of the transit time between the station and slot k. Deterministic planners assume the
+        nominal ground speed; wind-aware planners use the air-speed-limited ground speed at the estimated wind."""
+        d = self.sc.dist_station[k]
+        if not self.wind_aware: return d / self.cfg["v_fly"]
+        w = self.wind.vec(self.sc.slot_agl[k]) if self.oracle else self.w_est(self.sc.slot_agl[k])
+        dirv = -self.sc.dir_station[k] if back else self.sc.dir_station[k]
+        return d / ground_speed(dirv, w, self.cfg)
 
     def climb_J(self, k):
         dz = self.sc.slots[k][2] - self.sc.A[2]
         return max(dz, 0.0) * self.cfg["mass"] * 9.81 / self.cfg["climb_eff"]
 
     def e_ret_nom(self, k):
-        return self.cfg["p_fly"] * self.flight_time(k) + self.cfg["reserve"] * self.Emax
+        return self.cfg["p_fly"] * self.sc.dist_station[k] / self.cfg["v_fly"] + self.cfg["reserve"] * self.Emax
 
     def w_est(self, agl):
         w = self.wind.vec(agl)
         return w + self.wind_noise
 
-    def e_ret_air(self, k, wscale=1.0):
-        """Return-leg flight energy at the planner's wind estimate scaled by wscale."""
+    def e_ret_air(self, k, wscale=1.0, drot=0.0, truth=False):
+        """Return-leg flight energy at the planner's wind estimate, speed scaled by wscale and direction rotated by
+        drot (rad); the ground speed is limited by the maximum air speed, so a head wind also lengthens the leg."""
         c = self.cfg
-        w = self.w_est(self.sc.slot_agl[k]) * wscale
-        air = c["v_fly"] * (-self.sc.dir_station[k]) - w
-        return p_forward(float(np.hypot(air[0], air[1])), c) * self.flight_time(k)
+        w = (self.wind.vec(self.sc.slot_agl[k]) if truth else self.w_est(self.sc.slot_agl[k])) * wscale
+        if drot:
+            cs, sn = math.cos(drot), math.sin(drot); w = np.array([cs * w[0] - sn * w[1], sn * w[0] + cs * w[1]])
+        d = -self.sc.dir_station[k]
+        vg = ground_speed(d, w, c); air = vg * d - w
+        h = 0.5 * (self.sc.slot_msl[k] + self.sc.A[2])
+        return p_forward(float(np.hypot(air[0], air[1])), c, h) * self.sc.dist_station[k] / vg
 
     def risk_terms(self, u, k):
         """Mean return energy and the energy std of each uncertainty source (planner view)."""
@@ -409,11 +480,15 @@ class Sim:
         Eret = self.e_ret_air(k)
         Tr = self.flight_time(k) / c["wind_tau"]                               # OU wind averaged over the return leg
         cv_r = c["wind_cv"] * math.sqrt(2 / Tr * (1 - (1 - math.exp(-Tr)) / Tr)) if Tr > 1e-6 else c["wind_cv"]
-        sig_ret = abs(self.e_ret_air(k, 1 + cv_r) - Eret)                     # wind change on the way back
-        sigE = math.sqrt((c["soc_bias_sigma"] * self.Emax) ** 2 + (c["cap_sigma"] * Erep) ** 2)
+        cv_r *= self.us
+        dsig = c["dir_sigma"] * self.us * math.sqrt(min(1.0, 2 * c["dir_tau"] / max(self.flight_time(k, True), 1.0)))
+        s_speed = abs(self.e_ret_air(k, 1 + cv_r) - Eret)                     # wind-speed change on the way back
+        s_dir = 0.5 * (abs(self.e_ret_air(k, 1.0, dsig) - Eret) + abs(self.e_ret_air(k, 1.0, -dsig) - Eret))
+        sig_ret = math.sqrt(s_speed ** 2 + s_dir ** 2)                           # ... and direction change
+        sigE = self.us * math.sqrt((c["soc_bias_sigma"] * self.Emax) ** 2 + (c["cap_sigma"] * Erep) ** 2)
         w = float(np.hypot(*self.w_est(self.sc.slot_agl[k])))
         aw = c["a_wind"] * w * w
-        rcv = 2 * aw / (1 + aw) * c["wind_cv"]                                # hover-power sensitivity to wind
+        rcv = 2 * aw / (1 + aw) * c["wind_cv"] * self.us                      # hover-power sensitivity to wind
         return Erep, Eret, sig_ret, sigE, rcv
 
     def deadline(self, u, k, z=None):
@@ -424,6 +499,10 @@ class Sim:
         D_safe with probability >= 1-eps, so the planning deadline is D_safe - z * sigma_D, where sigma_D is
         the forecast error of D_safe caused by future wind/turbulence changes over the horizon."""
         c = self.cfg
+        if self.oracle:                                     # true energy, true current wind, true power
+            P, _ = self.power_true(u)
+            Eret = self.e_ret_air(k, truth=True) * 1.10 + c["reserve"] * u.C
+            return self.t + max(0.0, (u.E - Eret) / P)
         if not self.risk or z is None:
             Eret = self.e_ret_nom(k) + c["margin"] * self.Emax
             return self.t + max(0.0, (self.E_rep(u) - Eret) / c["p_hover"])
@@ -434,7 +513,7 @@ class Sim:
         avg = math.sqrt(min(1.0, 2 * c["wind_tau"] / max(tau, 1.0)))            # averaging of OU wind over tau
         # forecast error of D_safe over the horizon: hover-rate change (wind/turbulence) and the change of the
         # return-leg energy if the wind drifts before departure (OU: relative std cv*sqrt(1-exp(-2 tau/T_w)))
-        cv_h = c["wind_cv"] * math.sqrt(1 - math.exp(-2 * tau / c["wind_tau"]))
+        cv_h = c["wind_cv"] * self.us * math.sqrt(1 - math.exp(-2 * tau / c["wind_tau"]))
         sig_rh = abs(self.e_ret_air(k, 1 + cv_h) - Eret)
         sig_E = math.sqrt((r * tau) ** 2 * ((rcv * avg) ** 2 + c["gust_cv"] ** 2 * min(1.0, 2 * c["gust_tau"] / max(tau, 1.0))) + sig_rh ** 2)
         return self.t + max(0.0, tau - z * sig_E / r)
@@ -442,10 +521,13 @@ class Sim:
     def must_leave(self, u, k):
         """Safety rule (break-before-make if no successor has arrived)."""
         c = self.cfg
+        if self.oracle:
+            return u.E <= self.e_ret_air(k, truth=True) * 1.10 + c["reserve"] * u.C
         if self.risk:
             Erep, Eret, sig_ret, sigE, rcv = self.risk_terms(u, k)
             return Erep - self.z_crash * math.sqrt(sigE ** 2 + sig_ret ** 2) <= Eret + c["reserve"] * self.Emax
-        return self.E_rep(u) <= self.e_ret_nom(k) + 0.5 * c["margin"] * self.Emax
+        # one safety rule for all margin-based methods (independent of their tuned margin)
+        return self.E_rep(u) <= self.e_ret_nom(k) + c["safety"] * self.Emax
 
     # ---------------- UAV actions ----------------
     def _new_uid(self, u, k):
@@ -456,8 +538,10 @@ class Sim:
 
     def _launch(self, u, k, successor=False):
         u.state = OUT; u.slot = k; u.dest = k; u.sorties += 1
+        u.rem = self.sc.dist_station[k]
         u.t_arrive = self.t + self.flight_time(k)
         u.dirv = self.sc.dir_station[k]; u.agl = self.sc.slot_agl[k]
+        u.h_msl = 0.5 * (self.sc.slot_msl[k] + self.sc.A[2]); u.forced_dep = False
         u.E -= self.climb_J(k); u.flight_J += self.climb_J(k)
         u.requested = False; u.leave_at = None; u.plan_leave = None
         if successor: self.successor[k] = u.id
@@ -467,6 +551,7 @@ class Sim:
         p, q = self.sc.slots[k_from], self.sc.slots[k_to]
         d = float(np.linalg.norm(q[:2] - p[:2]))
         u.state = OUT; u.slot = k_to; u.dest = k_to
+        u.rem = d; u.h_msl = 0.5 * (self.sc.slot_msl[k_from] + self.sc.slot_msl[k_to])
         u.t_arrive = self.t + d / self.cfg["v_fly"]
         u.dirv = (q[:2] - p[:2]) / max(d, 1.0); u.agl = 0.5 * (self.sc.slot_agl[k_from] + self.sc.slot_agl[k_to])
         u.requested = False; u.leave_at = None
@@ -474,7 +559,7 @@ class Sim:
 
     def _arrive(self, u):
         k = u.slot; cur = self.serving[k]
-        u.agl = self.sc.slot_agl[k]
+        u.agl = self.sc.slot_agl[k]; u.h_msl = self.sc.slot_msl[k]
         if self.successor[k] == u.id and cur is None:
             self.successor[k] = None
         if cur is None:
@@ -486,8 +571,8 @@ class Sim:
         else:
             u.state = WAITING; self._new_uid(u, k)
             old = self.uavs[cur]
-            if self.base == "CCRR":
-                if self.flags["announce"]: self._announce_join(u.uid, k)
+            if self.announce:
+                self._announce_join(u.uid, k)
                 old.leave_at = self.t + self.cfg["t_overlap"]
             else:
                 old.leave_at = self.t   # clear-to-leave on arrival of the replacement
@@ -497,15 +582,29 @@ class Sim:
             Enom = self.Emax * (1 - self.cfg["pherr_margin"]) - self.climb_J(k) - self.cfg["p_fly"] * self.flight_time(k)
             u.plan_leave = self.t + max(0.0, (Enom - self.e_ret_nom(k)) / self.cfg["p_hover"])
 
+    def _ann_delivered(self, src, dst):
+        """One announcement packet from src to dst: up to ann_tries attempts over the real channel, each also lost
+        with the extra probability ann_loss."""
+        self.ann_sent += 1
+        for _ in range(self.cfg["ann_tries"]):
+            if self.rng.random() < self.link_pdr(src, dst) * (1 - self.cfg["ann_loss"]): return True
+        self.ann_lost += 1
+        return False
+
     def _announce_join(self, uid, k):
+        """Join announcement heard only by one-hop neighbours (mean SNR > 0 dB) that receive it; the receivers
+        accept the link at once and seed its quality with a free-space (geometric) estimate, refined by HELLOs."""
         self.ctrl_msgs += 1
+        lu = self.node_loc[uid]
         for v in list(self.node_loc):
-            if v != uid:
-                self.last_heard[(v, uid)] = self.t; self.last_heard[(uid, v)] = self.t
-                self.heard_cnt[(v, uid)] = 99; self.heard_cnt[(uid, v)] = 99
-                lv, lu = self.node_loc[v], self.node_loc[uid]
-                q = 1.0 if lv == lu else float(pdr_of_snr(self.sc.snr0[lv, lu], self.cfg))
-                self.dr[(v, uid)] = q; self.dr[(uid, v)] = q
+            if v == uid: continue
+            lv = self.node_loc[v]
+            if lv != lu and self.snr0[lv, lu] < 0: continue          # not a one-hop neighbour
+            if lv != lu and not self._ann_delivered(uid, v): continue
+            q = 1.0 if lv == lu else float(pdr_of_snr(self.sc.snr_geo[lv, lu], self.cfg))
+            for a_, b_ in ((v, uid), (uid, v)):
+                self.last_heard[a_, b_] = self.t; self.heard_cnt[a_, b_] = max(self.heard_cnt.get((a_, b_), 0), self.cfg["accept_hellos"])
+                self.dr[a_, b_] = q
         self.nh_time = -1e9
 
     def _depart(self, u, announced, forced=False):
@@ -516,15 +615,21 @@ class Sim:
             if succ is not None and self.uavs[succ].state == WAITING:
                 s = self.uavs[succ]
                 s.state = SERVING; self.serving[k] = s.id; self.successor[k] = None
-                if self.base == "CCRR":
-                    self.queues[s.uid].extend(self.queues[uid]); self.queues[uid] = []
+                if self.announce:                    # queue hand-off to the co-located successor
+                    q = self.queues[uid]; ok = [p for p in q if self.rng.random() < self.link_pdr(uid, s.uid)]
+                    self.drop_mac += len(q) - len(ok); self.queues[s.uid].extend(ok); self.queues[uid] = []
                 self._plan_pherr(s, k)
             self.handovers += 1
             if forced and self.serving[k] is None: self.forced += 1
         self.drop_stale += len(self.queues.get(uid, [])); self.queues[uid] = []
-        if announced:
+        if announced:                                # leave announcement: neighbours that hear it drop the node
             self.ctrl_msgs += 1
-            for key in [kk for kk in self.last_heard if uid in kk]: del self.last_heard[key]
+            for v in list(self.node_loc):
+                if v == uid: continue
+                lv, lu = self.node_loc[v], self.node_loc[uid]
+                if lv != lu and self.snr0[lv, lu] < 0: continue
+                if lv == lu or self._ann_delivered(uid, v):
+                    self.last_heard.pop((v, uid), None); self.last_heard.pop((uid, v), None)
             self.nh_time = -1e9
         self.node_loc.pop(uid, None)
         u.uid = None
@@ -533,8 +638,10 @@ class Sim:
             return
         if self.base == "CASCADE" and k == 0:
             self.cascade_active = False
-        u.state = RETURNING; u.t_arrive = self.t + self.flight_time(k)
+        u.state = RETURNING; u.t_arrive = self.t + self.flight_time(k, True)
         u.dirv = -self.sc.dir_station[k]; u.agl = self.sc.slot_agl[k]; u.dest = None
+        u.rem = self.sc.dist_station[k]; u.h_msl = 0.5 * (self.sc.slot_msl[k] + self.sc.A[2])
+        u.forced_dep = forced
 
     # ---------------- per-step dynamics ----------------
     def step_uavs(self):
@@ -546,16 +653,28 @@ class Sim:
             st = u.state
             if st in (OUT, RETURNING, SERVING, WAITING):
                 u.gust = self.gust_env[u.slot if u.slot is not None else 0]
-                P = self.power_true(u)
+                P, vg = self.power_true(u)
                 u.E -= P * dt
-                if st in (OUT, RETURNING): u.flight_J += P * dt
+                wv = self.wind.vec(u.agl); wsp = float(np.hypot(wv[0], wv[1]))
+                if self.t_start is not None:
+                    self.air_s += dt
+                    if wsp > c["wind_limit"]: self.over_env_s += dt
+                if st in (OUT, RETURNING):
+                    u.flight_J += P * dt
+                    if vg < c["v_fly"] - 1e-6 and self.t_start is not None: self.cap_bind_s += dt
+                    u.rem -= vg * dt; u.t_arrive = self.t + max(u.rem, 0.0) / max(vg, 1.0)
                 # on-board power measurement (planner input), 60 s EWMA, 2 % noise
                 pm = P * (1 + self.rng.normal(0, 0.02))
                 if st in (SERVING, WAITING):
                     u.p_meas = pm if u.p_meas is None else u.p_meas + (pm - u.p_meas) * dt / 60.0
-                if st in (OUT, RETURNING) and self.t >= u.t_arrive:
+                if st in (OUT, RETURNING) and u.rem <= 0:
                     if st == OUT: self._arrive(u)
-                    else: u.state = SWAPQ; u.slot = None
+                    else:
+                        if self.t_start is not None:
+                            self.landings += 1; viol = u.E < c["reserve"] * u.C
+                            self.reserve_viol += viol
+                            if u.forced_dep: self.forced_landings += 1; self.forced_viol += viol
+                        u.state = SWAPQ; u.slot = None
             elif st == SWAPQ and busy < c["station_cap"]:
                 u.state = SWAPPING; busy += 1
                 u.t_done = self.t + (c["t_swap"] if c["station_mode"] == "swap" else max(0.0, u.C - u.E) / c["p_charge"])
@@ -596,7 +715,7 @@ class Sim:
                     sb = self.standby()
                     if sb:
                         if m == "IDEAL":
-                            u = sb[0]; u.slot = k; u.state = SERVING; u.agl = self.sc.slot_agl[k]
+                            u = sb[0]; u.slot = k; u.state = SERVING; u.agl = self.sc.slot_agl[k]; u.h_msl = self.sc.slot_msl[k]
                             self.serving[k] = u.id; self._new_uid(u, k); self._announce_join(u.uid, k)
                             self.handovers += 1; u.sorties += 1
                         else:
@@ -608,13 +727,12 @@ class Sim:
                 self._depart(u, announced=self.announce); continue
             if m == "IDEAL":
                 # oracle: true energy, instantaneous announced swap
-                w = self.wind.vec(self.sc.slot_agl[k]); air = c["v_fly"] * (-self.sc.dir_station[k]) - w
-                need = p_forward(float(np.hypot(air[0], air[1])), c) * self.flight_time(k) * 1.5 + c["reserve"] * self.Emax
+                need = self.e_ret_air(k, truth=True) * 1.5 + c["reserve"] * self.Emax
                 if u.E <= need:
                     sb = self.standby()
                     self._depart(u, True)
                     if sb and self.serving[k] is None:
-                        n = sb[0]; n.slot = k; n.state = SERVING; n.agl = self.sc.slot_agl[k]
+                        n = sb[0]; n.slot = k; n.state = SERVING; n.agl = self.sc.slot_agl[k]; n.h_msl = self.sc.slot_msl[k]
                         self.serving[k] = n.id; self._new_uid(n, k); self._announce_join(n.uid, k); n.sorties += 1
                 continue
             if self.must_leave(u, k):
@@ -737,7 +855,7 @@ class Sim:
     def link_pdr(self, u, v):
         lu, lv = self.node_loc[u], self.node_loc[v]
         if lu == lv: return 1.0
-        snr = self.sc.snr0[lu, lv] + self.slow[lu, lv]
+        snr = self.snr0[lu, lv] + self.slow[lu, lv]
         Kr = 10 ** (self.cfg["rician_k_db"] / 10)
         s = math.sqrt(Kr / (Kr + 1)); sg = math.sqrt(1 / (2 * (Kr + 1)))
         h = complex(s + self.rng.normal(0, sg), self.rng.normal(0, sg))
@@ -814,7 +932,7 @@ class Sim:
             keep = []; sent = 0
             for pkt in q:
                 gen_t, kind, dst, off = pkt
-                ttl = c["ttl_store"] if (kind == "urgent" and self.base == "CCRR") else c["ttl_default"]
+                ttl = c["ttl_store"] if (kind == "urgent" and self.announce and self.base != "IDEAL") else c["ttl_default"]
                 cur = u
                 while True:
                     nxt = nh_to[dst].get(cur)
@@ -863,6 +981,7 @@ class Sim:
     def run(self):
         c = self.cfg; dt = c["dt"]
         n = int(c["t_mission"] / dt)
+        plan_every = max(1, int(round(c["plan_period"] / dt)))
         self.wind_noise = self.rng_w.normal(0, c["wind_meas_sigma"], 2)
         for i in range(n):
             self.t = i * dt
@@ -873,8 +992,14 @@ class Sim:
             self.wind.step(dt)
             if i % 100 == 0: self.wind_noise = 0.8 * self.wind_noise + self.rng_w.normal(0, c["wind_meas_sigma"] * 0.6, 2)
             self.step_uavs()
-            self.decide()
-            if self.t_start is not None: self.empty_log[i] = any(s is None for s in self.serving)
+            if i % plan_every == 0:                  # rotation decisions at 1 Hz
+                _t0 = time.perf_counter(); self.decide(); self.plan_s += time.perf_counter() - _t0; self.plan_n += 1
+            if self.t_start is not None:
+                self.empty_log[i] = any(s is None for s in self.serving)
+                for k in range(self.K):
+                    e = self.serving[k] is None
+                    if e and not self._was_empty[k]: self.empty_events += 1
+                    self._was_empty[k] = e
             self.step_channel(); self.step_hello()
             if self.t_start is not None: self.gen_traffic()
             else: self.rng_t.random()
@@ -911,6 +1036,10 @@ class Sim:
             sorties=sum(u.sorties for u in self.uavs),
             drop_stale=self.drop_stale, drop_noroute=self.drop_noroute, drop_mac=self.drop_mac, drop_queue=self.drop_queue,
             flight_energy_MJ=float(sum(u.flight_J for u in self.uavs) / 1e6), ctrl_msgs=self.ctrl_msgs,
+            landings=self.landings, reserve_viol=self.reserve_viol, forced_landings=self.forced_landings,
+            forced_viol=self.forced_viol, empty_events=self.empty_events,
+            over_envelope_frac=self.over_env_s / max(self.air_s, 1.0), cap_binding_s=self.cap_bind_s,
+            ann_sent=self.ann_sent, ann_lost=self.ann_lost, plan_ms=1000 * self.plan_s / max(self.plan_n, 1),
         )
 
 _SC_CACHE = {}

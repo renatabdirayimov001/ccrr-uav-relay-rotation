@@ -1,0 +1,48 @@
+{
+ "wind6": {
+  "ERDELJ_D_A": {
+   "margin": 0.2
+  },
+  "RISK_IND_A": {
+   "eps_ind": 0.2,
+   "eps_crash": 0.2
+  },
+  "CCRR_noRisk": {
+   "margin": 0.25,
+   "early_h": 1000000000.0
+  },
+  "CCRR_noCouple": {
+   "eps_chain": 0.1,
+   "eps_crash": 0.2,
+   "early_h": 1000000000.0
+  },
+  "CCRR": {
+   "eps_chain": 0.05,
+   "eps_crash": 0.2,
+   "early_h": 1000000000.0
+  }
+ },
+ "nominal": {
+  "ERDELJ_D_A": {
+   "margin": 0.25
+  },
+  "RISK_IND_A": {
+   "eps_ind": 0.4,
+   "eps_crash": 0.2
+  },
+  "CCRR_noRisk": {
+   "margin": 0.15,
+   "early_h": 1000000000.0
+  },
+  "CCRR_noCouple": {
+   "eps_chain": 0.05,
+   "eps_crash": 0.2,
+   "early_h": 1000000000.0
+  },
+  "CCRR": {
+   "eps_chain": 0.1,
+   "eps_crash": 0.2,
+   "early_h": 1000000000.0
+  }
+ }
+}

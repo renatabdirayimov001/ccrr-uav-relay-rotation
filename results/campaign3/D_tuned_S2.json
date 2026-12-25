@@ -1,0 +1,19 @@
+{
+ "ERDELJ_D_A": {
+  "margin": 0.05
+ },
+ "CCRR_noRisk": {
+  "margin": 0.1,
+  "early_h": 1000000000.0
+ },
+ "CCRR_noCouple": {
+  "eps_chain": 0.2,
+  "eps_crash": 0.2,
+  "early_h": 1000000000.0
+ },
+ "CCRR": {
+  "eps_chain": 0.2,
+  "eps_crash": 0.2,
+  "early_h": 1000000000.0
+ }
+}

@@ -1,11 +1,24 @@
 {
-  "title": "ccrr-uav-relay-rotation: chance-constrained, chain-coupled relay rotation for battery-limited multi-hop UAV relay chains (simulator, notebooks and results)",
+  "title": "ccrr-uav-relay-rotation: chain-coupled relay rotation for battery-limited multi-hop UAV relay chains (simulator, notebooks and results)",
   "upload_type": "software",
-  "description": "Packet-level simulator, Kaggle notebooks, raw per-seed results and figures for the paper 'Chance-constrained, chain-coupled relay rotation for battery-limited multi-hop UAV relay chains in emergency communications under wind and battery uncertainty'. The simulator models a terrain-aware multi-hop UAV relay chain (knife-edge diffraction over a 30 m DEM, slow and Rician fading, OLSR-style link sensing, ETX routing), a rotary-wing energy model under stochastic, height-dependent wind, battery-gauge and capacity uncertainty, a limited battery station, and common random numbers. It compares the proposed CCRR scheme with seven baselines.",
+  "description": "Packet-level simulator, Kaggle notebooks, raw per-seed results and figures for the paper 'Chain-coupled relay rotation for battery-limited multi-hop UAV relay chains in emergency communications: when does coordinating the spare pipeline pay off?'. The simulator models a terrain-aware multi-hop UAV relay chain with knife-edge diffraction, fading, link sensing and ETX routing, a rotary-wing energy model with wind, air-speed limit and air density, battery uncertainty and a limited station. Version 2.0.0 contains simulator v0.4 and three experiment campaigns.",
   "creators": [
-    {"name": "Abdirayimov, Renat", "orcid": "0009-0005-3636-8864", "affiliation": "Department of Infocommunication Engineering, Tashkent University of Information Technologies named after Muhammad al-Khwarizmi"}
+    {
+      "name": "Abdirayimov, Renat",
+      "orcid": "0009-0005-3636-8864",
+      "affiliation": "Department of Infocommunication Engineering, Tashkent University of Information Technologies named after Muhammad al-Khwarizmi"
+    }
   ],
-  "keywords": ["UAV relay chain", "battery replacement", "make-before-break", "chance constraint", "wind uncertainty", "emergency communication", "persistent service", "FANET"],
+  "keywords": [
+    "UAV relay chain",
+    "battery replacement",
+    "make-before-break",
+    "chance constraint",
+    "wind uncertainty",
+    "emergency communication",
+    "persistent service",
+    "FANET"
+  ],
   "license": "MIT",
   "access_right": "open"
 }
