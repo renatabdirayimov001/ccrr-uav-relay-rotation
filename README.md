@@ -1,6 +1,6 @@
 # Chain-coupled relay rotation (CCRR) for multi-hop UAV relay chains
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25406501.svg)](https://doi.org/10.5281/zenodo.25406501)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25619562.svg)](https://doi.org/10.5281/zenodo.25619562)
 
 Simulator, Kaggle notebooks and raw per-seed results for the paper
 

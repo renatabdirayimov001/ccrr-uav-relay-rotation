@@ -10,6 +10,6 @@ authors:
 version: "2.0.0"
 date-released: "2026-12-25"
 license: MIT
-doi: 10.5281/zenodo.25406501
+doi: 10.5281/zenodo.25619562
 repository-code: "https://github.com/renatabdirayimov001/ccrr-uav-relay-rotation"
 keywords: [UAV relay chain, battery replacement, make-before-break, chance constraint, wind uncertainty, emergency communication, persistent service]
